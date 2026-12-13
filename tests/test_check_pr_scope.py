@@ -20,7 +20,7 @@ RECORD = {'environment_source': {'interpreter': {'implementation': 'cpython', 'v
 
 
 def git(repo, *args):
-    return subprocess.run(['git', '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c',
+    return subprocess.run(['git', '-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c',
                            'commit.gpgsign=false', *args], cwd=repo, check=True, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE).stdout.decode()
 
@@ -244,6 +244,77 @@ class ScopeTests(unittest.TestCase):
         git(self.repo, 'branch', '-q', '-D', 'pr')
         git(self.repo, 'branch', '-q', '-m', 'other', 'pr')
         self.assert_refused('0 merge bases')
+
+    def test_mixed_submission_and_tools_change_is_refused_as_code_change(self):
+        self.add_submission('2026-11-02-model-y-v1')
+        write(self.repo, 'tools/helper.py', 'print("helper")\n')
+        code, stdout, output = self.check()
+        self.assertEqual(code, 1, stdout)
+        self.assertIn('Anything else is a code change and is reviewed as one.', stdout)
+        self.assertIn("'tools/helper.py': outside runs/submitted/<name>/ and leaderboard/board.json", stdout)
+        self.assertEqual(output, '')
+
+    def test_mixed_board_and_tools_change_is_refused_as_code_change(self):
+        write(self.repo, 'leaderboard/board.json', '{"rows": 2}\n')
+        write(self.repo, 'tools/build_board.py', 'print(3)\n')
+        code, stdout, output = self.check()
+        self.assertEqual(code, 1, stdout)
+        self.assertIn('Anything else is a code change and is reviewed as one.', stdout)
+        self.assertIn("'tools/build_board.py': outside runs/submitted/<name>/ and leaderboard/board.json", stdout)
+        self.assertEqual(output, '')
+
+    def test_lookalike_prefixes_and_tools_classify_as_code(self):
+        write(self.repo, 'tools/helper.py', 'print(1)\n')
+        write(self.repo, 'runs_notes/readme.txt', 'notes\n')
+        write(self.repo, 'leaderboard_notes/info.txt', 'info\n')
+        code, stdout, output = self.check()
+        self.assertEqual(code, 0, stdout)
+        self.assertIn('kind=code', output)
+        self.assertIn('matrix={"include": []}', output)
+        self.assertIn('any=false', output)
+
+    def test_adding_file_to_published_run_directory_is_blocked(self):
+        self.add_submission('2026-11-02-model-x-v1')
+        write(self.repo, 'runs/family/V1-correct/extra.json', '{}\n')
+        self.assert_refused("'runs/family/V1-correct/extra.json': outside")
+
+    def test_removing_published_run_record_is_blocked(self):
+        git(self.repo, 'rm', '-q', 'runs/family/V1-correct/run.json')
+        self.assert_refused("'runs/family/V1-correct/run.json': outside")
+
+    def test_new_non_submitted_run_directory_is_blocked(self):
+        write(self.repo, 'runs/published/2026-11-02-baseline/run.json', '{}\n')
+        self.assert_refused("'runs/published/2026-11-02-baseline/run.json': outside")
+
+    def test_modifying_existing_submission_run_json_is_blocked(self):
+        write(self.repo, 'runs/submitted/2026-11-01-existing-v1/run.json', '{"tampered": true}\n')
+        self.assert_refused('already on the base branch')
+
+    def test_extra_leaderboard_file_is_blocked(self):
+        write(self.repo, 'leaderboard/extra.json', '{}\n')
+        self.assert_refused("'leaderboard/extra.json': outside")
+
+    def test_deleting_board_file_is_blocked(self):
+        git(self.repo, 'rm', '-q', 'leaderboard/board.json')
+        self.assert_refused('leaderboard/board.json must stay a regular file')
+
+    def test_submission_folder_name_length_boundaries(self):
+        self.add_submission('a01')
+        self.add_submission('a' + 'b' * 99)
+        code, stdout, output = self.check()
+        self.assertEqual(code, 0, stdout)
+        matrix = json.loads(re.search(r'^matrix=(.*)$', output, re.M).group(1))
+        self.assertEqual([row['name'] for row in matrix['include']], ['a01', 'a' + 'b' * 99])
+
+    def test_submission_folder_name_too_short_or_too_long_is_refused(self):
+        too_long = 'a' + 'b' * 100
+        self.add_submission('ab')
+        self.add_submission(too_long)
+        code, stdout, output = self.check()
+        self.assertEqual(code, 1, stdout)
+        self.assertIn("'runs/submitted/ab/run.json': the folder name", stdout)
+        self.assertIn(f"'runs/submitted/{too_long}/run.json': the folder name", stdout)
+        self.assertEqual(output, '')
 
 
 class WorkflowTrustBoundaryTests(unittest.TestCase):
