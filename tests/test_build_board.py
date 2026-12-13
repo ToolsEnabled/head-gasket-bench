@@ -157,6 +157,75 @@ class BuildBoardTests(unittest.TestCase):
                 build_board.build(runs)
             self.assertIn('not-a-known-run', str(caught.exception))
 
+    def _copy_base_runs(self, tmp):
+        runs = Path(tmp) / 'runs'
+        for part in ('reference', 'exploratory'):
+            shutil.copytree(REPO / 'runs' / part, runs / part,
+                            ignore=shutil.ignore_patterns('actions.jsonl', 'report.json'))
+        return runs
+
+    def _add_submitted(self, runs, name, variant, points, s_full, productive, penalty, submitter='tester'):
+        folder = runs / 'submitted' / name
+        folder.mkdir(parents=True)
+        (folder / 'run.json').write_text(json.dumps(fake_record(variant, points, s_full, productive, penalty)))
+        (folder / 'SUBMISSION.json').write_text(json.dumps(
+            {'model_label': 'model-' + name, 'client': 'client-x', 'variant': variant,
+             'date': '2026-11-05', 'submitter': submitter}))
+
+    def test_tied_scores_order_deterministically_independent_of_creation_order(self):
+        tied_items = [
+            ('z-tie-v2', 'V2', 14, 0, 12000, 10),
+            ('a-tie-v2', 'V2', 14, 0, 18000, 900),
+            ('m-tie-v2', 'V2', 14, 0, 15000, 300),
+            ('z-tie-v1', 'V1', 16, 0, 11000, 0),
+            ('a-tie-v1', 'V1', 16, 0, 19000, 500),
+        ]
+        with tempfile.TemporaryDirectory() as tmp_a, tempfile.TemporaryDirectory() as tmp_b:
+            runs_a = self._copy_base_runs(tmp_a)
+            runs_b = self._copy_base_runs(tmp_b)
+            for item in tied_items:
+                self._add_submitted(runs_a, *item)
+            for item in reversed(tied_items):
+                self._add_submitted(runs_b, *item)
+            bytes_a = build_board.build(runs_a)
+            bytes_b = build_board.build(runs_b)
+            self.assertEqual(bytes_a, bytes_b)
+            rows = json.loads(bytes_a)['rows']
+            v2_names = [r['name'] for r in rows if r['variant'] == 'V2']
+            self.assertEqual(v2_names, ['submitted/a-tie-v2', 'submitted/m-tie-v2', 'submitted/z-tie-v2'])
+            v1_tied = [r['name'] for r in rows if r['variant'] == 'V1' and r['s_partial'] == round(16 / 36, 6)]
+            self.assertEqual(v1_tied, [*OPUS, 'submitted/a-tie-v1', 'submitted/z-tie-v1'])
+
+    def test_check_fails_on_missing_stale_or_reordered_board(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = self._copy_base_runs(tmp)
+            self._add_submitted(runs, '2026-11-05-alpha', 'V2', 12, 0, 14000, 100)
+            out = Path(tmp) / 'board.json'
+            self.assertEqual(build_board.main(['--runs', str(runs), '--out', str(out), '--check']), 1)
+            self.assertEqual(build_board.main(['--runs', str(runs), '--out', str(out)]), 0)
+            self.assertEqual(build_board.main(['--runs', str(runs), '--out', str(out), '--check']), 0)
+            self._add_submitted(runs, '2026-11-05-beta', 'V2', 12, 0, 13000, 50)
+            done = subprocess.run(
+                [sys.executable, '-B', str(REPO / 'tools' / 'build_board.py'),
+                 '--runs', str(runs), '--out', str(out), '--check'],
+                cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn(b'FAIL', done.stdout)
+            self.assertEqual(build_board.main(['--runs', str(runs), '--out', str(out)]), 0)
+            parsed = json.loads(out.read_bytes())
+            parsed['rows'].reverse()
+            out.write_bytes((json.dumps(parsed, indent=2, ensure_ascii=False) + '\n').encode('utf-8'))
+            self.assertEqual(build_board.main(['--runs', str(runs), '--out', str(out), '--check']), 1)
+
+    def test_missing_submitted_directory_builds_and_checks_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = self._copy_base_runs(tmp)
+            self.assertFalse((runs / 'submitted').exists())
+            out = Path(tmp) / 'board.json'
+            self.assertEqual(build_board.main(['--runs', str(runs), '--out', str(out)]), 0)
+            self.assertEqual(build_board.main(['--runs', str(runs), '--out', str(out), '--check']), 0)
+            self.check_toolsenabled_rows(json.loads(out.read_bytes()))
+
 
 if __name__ == '__main__':
     unittest.main()
